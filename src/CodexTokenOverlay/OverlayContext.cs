@@ -90,6 +90,7 @@ internal sealed class OverlayContext : ApplicationContext
         menu.Items.Add(_resetManualMenuItem);
 
         _traditionalMenuItem = new ToolStripMenuItem("传统定位");
+        AddAnchorMenu(_traditionalMenuItem, "底部居中", AnchorMode.BottomCenter);
         AddAnchorMenu(_traditionalMenuItem, "标题栏右上", AnchorMode.TitleBarTopRight);
         AddAnchorMenu(_traditionalMenuItem, "自动吸附", AnchorMode.Auto);
         AddAnchorMenu(_traditionalMenuItem, "窗口内右上", AnchorMode.InsideTopRight);
@@ -155,6 +156,7 @@ internal sealed class OverlayContext : ApplicationContext
 
         _form.SetPresentation(_presentation);
         _form.CapsuleClicked += HandleCapsuleClicked;
+        _form.StripDragCompleted += HandleStripDragCompleted;
         _form.EditPreviewChanged += HandleEditPreviewChanged;
         _form.EditGestureCompleted += HandleEditGestureCompleted;
         _form.EditSaveRequested += (_, _) => SaveManualEditing();
@@ -182,6 +184,10 @@ internal sealed class OverlayContext : ApplicationContext
             }
             _settings.ManualPlacementEnabled = false;
             _settings.AnchorMode = mode;
+            if (mode == AnchorMode.BottomCenter)
+            {
+                _settings.StripPositionCustom = false;
+            }
             _settings.Save(_settingsPath);
             UpdateAnchorChecks();
             UpdateManualMenuState();
@@ -383,6 +389,11 @@ internal sealed class OverlayContext : ApplicationContext
         }
 
         _currentTarget = target;
+        if (_form.IsStripDragging)
+        {
+            UpdateManualMenuState();
+            return;
+        }
         ApplyLayout(target);
         UpdateManualMenuState();
     }
@@ -519,14 +530,34 @@ internal sealed class OverlayContext : ApplicationContext
 
     private OverlayLayoutRequest CreateLayoutRequest(
         CodexWindowInfo hostWindow,
-        Point? manualCenter = null) => new(
-        hostWindow,
-        _settings.AnchorMode,
-        _interaction.State == OverlayVisualState.Expanded,
-        _presentation.ExpandedRows.Count,
-        _presentation.ShowContextProgress,
-        manualCenter,
-        _settings.OverlayScalePercent);
+        Point? manualCenter = null)
+    {
+        Point? stripCenter = null;
+        if (_settings.StripPositionCustom
+            && _settings.AnchorMode == AnchorMode.BottomCenter
+            && !_settings.ManualPlacementEnabled)
+        {
+            var dpi = hostWindow.Dpi == 0 ? 96u : hostWindow.Dpi;
+            var workingArea = hostWindow.WorkingArea;
+            stripCenter = new Point(
+                workingArea.Left + (int)Math.Round(
+                    _settings.StripCenterXDip * dpi / 96d,
+                    MidpointRounding.AwayFromZero),
+                workingArea.Top + (int)Math.Round(
+                    _settings.StripCenterYDip * dpi / 96d,
+                    MidpointRounding.AwayFromZero));
+        }
+
+        return new OverlayLayoutRequest(
+            hostWindow,
+            _settings.AnchorMode,
+            _interaction.State == OverlayVisualState.Expanded,
+            _presentation.ExpandedRows.Count,
+            _presentation.ShowContextProgress,
+            manualCenter,
+            _settings.OverlayScalePercent,
+            stripCenter);
+    }
 
     private void BeginManualEditing()
     {
@@ -854,6 +885,23 @@ internal sealed class OverlayContext : ApplicationContext
         {
             StopOutsideClickPolling();
         }
+        ApplyLayout(_currentTarget);
+    }
+
+    private void HandleStripDragCompleted(object? sender, Point capsuleCenterScreen)
+    {
+        if (_currentTarget is null)
+        {
+            return;
+        }
+
+        var hostWindow = _currentTarget.HostWindow;
+        var dpi = hostWindow.Dpi == 0 ? 96u : hostWindow.Dpi;
+        var workingArea = hostWindow.WorkingArea;
+        _settings.StripPositionCustom = true;
+        _settings.StripCenterXDip = (capsuleCenterScreen.X - workingArea.Left) * 96d / dpi;
+        _settings.StripCenterYDip = (capsuleCenterScreen.Y - workingArea.Top) * 96d / dpi;
+        _settings.Save(_settingsPath);
         ApplyLayout(_currentTarget);
     }
 

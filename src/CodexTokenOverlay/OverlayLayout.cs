@@ -47,7 +47,8 @@ internal sealed record OverlayLayoutRequest(
     int ExpandedRowCount,
     bool ShowContextProgress,
     Point? ManualCapsuleCenter = null,
-    int ScalePercent = ManualAttachmentRules.DefaultScalePercent);
+    int ScalePercent = ManualAttachmentRules.DefaultScalePercent,
+    Point? StripCenter = null);
 
 internal sealed record OverlayLayoutResult(
     OverlayVisualState State,
@@ -60,6 +61,8 @@ internal sealed record OverlayLayoutResult(
     int ExpandedRowHeight,
     int ScalePercent = ManualAttachmentRules.DefaultScalePercent)
 {
+    public bool ShowStrip { get; init; }
+
     public bool ContainsClientPoint(Point point) =>
         CapsuleBounds.Contains(point.X, point.Y) || PanelBounds.Contains(point.X, point.Y);
 
@@ -81,6 +84,14 @@ internal static class OverlayLayoutCalculator
     private const int PanelChromeHeightDip = 122;
     private const int NormalRowHeightDip = 30;
     private const int MinimumRowHeightDip = 24;
+    private const int BottomCenterStripMarginDip = 6;
+    private const int BottomCenterStripBottomOverlapDip = 8;
+    private const int BottomCenterStripHeightDip = 28;
+    private const int BottomCenterStripHorizontalPaddingDip = 6;
+    private const int BottomCenterStripFieldGapDip = 4;
+
+    // 依次对应：Token 速度、总 Token、缓存命中率、上下文剩余、输入、输出、本轮花费、会话花费。
+    internal static readonly int[] BottomCenterStripFieldWidthsDip = { 127, 112, 106, 114, 94, 82, 120, 127 };
 
     private const int LegacyOutsideGapDip = 10;
     private const int LegacyInsideMarginDip = 18;
@@ -97,9 +108,12 @@ internal static class OverlayLayoutCalculator
             return CalculateManual(request);
         }
 
-        return request.AnchorMode == AnchorMode.TitleBarTopRight
-            ? CalculateTitleBar(request)
-            : CalculateLegacy(request);
+        return request.AnchorMode switch
+        {
+            AnchorMode.BottomCenter => CalculateBottomCenter(request),
+            AnchorMode.TitleBarTopRight => CalculateTitleBar(request),
+            _ => CalculateLegacy(request)
+        };
     }
 
     public static Size GetCollapsedSize(
@@ -270,6 +284,171 @@ internal static class OverlayLayoutCalculator
         }
 
         return collapsed;
+    }
+
+    private static OverlayLayoutResult CalculateBottomCenter(OverlayLayoutRequest request)
+    {
+        var host = request.HostWindow;
+        var dpi = host.Dpi == 0 ? 96u : host.Dpi;
+        var scalePercent = ManualAttachmentRules.SanitizeScale(request.ScalePercent);
+        var workingArea = host.WorkingArea;
+        if (host.Dpi == 0 || workingArea.IsEmpty)
+        {
+            return Hidden(host.Dpi, ExpansionDirection.Up, scalePercent);
+        }
+
+        var fieldGap = ScaleOverlayDip(BottomCenterStripFieldGapDip, dpi, scalePercent);
+        var dividerWidth = Math.Max(1, ScaleOverlayDip(1, dpi, scalePercent));
+        var padding = ScaleOverlayDip(BottomCenterStripHorizontalPaddingDip, dpi, scalePercent);
+        var fieldsWidth = 0;
+        foreach (var fieldWidth in BottomCenterStripFieldWidthsDip)
+        {
+            fieldsWidth += ScaleOverlayDip(fieldWidth, dpi, scalePercent);
+        }
+
+        var preferredWidth = fieldsWidth
+            + ((BottomCenterStripFieldWidthsDip.Length - 1) * ((2 * fieldGap) + dividerWidth))
+            + (2 * padding);
+        var capsuleWidth = Math.Min(preferredWidth, Math.Max(0, workingArea.Width));
+        var capsuleHeight = ScaleOverlayDip(BottomCenterStripHeightDip, dpi, scalePercent);
+        var bottomOverlap = ScaleOverlayDip(BottomCenterStripBottomOverlapDip, dpi, scalePercent);
+        if (capsuleWidth < Math.Max(1, padding * 2) || capsuleHeight > workingArea.Height)
+        {
+            return Hidden(host.Dpi, ExpansionDirection.Up, scalePercent);
+        }
+
+        IntRect capsuleScreen;
+        if (request.StripCenter is { } stripCenter)
+        {
+            capsuleScreen = new IntRect(
+                Clamp(
+                    stripCenter.X - (capsuleWidth / 2),
+                    workingArea.Left,
+                    workingArea.Right - capsuleWidth),
+                Clamp(
+                    stripCenter.Y - (capsuleHeight / 2),
+                    workingArea.Top,
+                    workingArea.Bottom + bottomOverlap - capsuleHeight),
+                capsuleWidth,
+                capsuleHeight);
+        }
+        else
+        {
+            capsuleScreen = new IntRect(
+                workingArea.Left + ((workingArea.Width - capsuleWidth) / 2),
+                workingArea.Bottom + bottomOverlap
+                    - ScaleOverlayDip(BottomCenterStripMarginDip, dpi, scalePercent)
+                    - capsuleHeight,
+                capsuleWidth,
+                capsuleHeight);
+        }
+
+        var direction = ChooseDirection(request, capsuleScreen, workingArea, dpi, scalePercent);
+        var collapsed = Collapsed(
+            host.Dpi,
+            CollapsedDisplayMode.TwoFields,
+            direction,
+            capsuleScreen,
+            scalePercent) with { ShowStrip = true };
+        if (!request.RequestExpanded)
+        {
+            return collapsed;
+        }
+
+        var panelWidth = Math.Min(ScaleOverlayDip(ExpandedWidthDip, dpi, scalePercent), workingArea.Width);
+        if (panelWidth <= 0)
+        {
+            return collapsed;
+        }
+
+        var panelGap = ScaleOverlayDip(CapsulePanelGapDip, dpi, scalePercent);
+        var formWidth = Math.Max(capsuleWidth, panelWidth);
+        var formLeft = workingArea.Left + ((workingArea.Width - formWidth) / 2);
+        var panelLeft = workingArea.Left + ((workingArea.Width - panelWidth) / 2);
+
+        if (direction == ExpansionDirection.Down)
+        {
+            var panelTop = capsuleScreen.Bottom + panelGap;
+            var availableBelow = workingArea.Bottom - panelTop;
+            if (!TryGetPanelSize(
+                request,
+                dpi,
+                scalePercent,
+                availableBelow,
+                out var panelHeight,
+                out var rowHeight))
+            {
+                return collapsed;
+            }
+
+            var formBounds = new IntRect(
+                formLeft,
+                capsuleScreen.Top,
+                formWidth,
+                panelTop + panelHeight - capsuleScreen.Top);
+            return new OverlayLayoutResult(
+                OverlayVisualState.Expanded,
+                CollapsedDisplayMode.TwoFields,
+                ExpansionDirection.Down,
+                host.Dpi,
+                formBounds,
+                new IntRect(
+                    capsuleScreen.Left - formLeft,
+                    0,
+                    capsuleWidth,
+                    capsuleHeight),
+                new IntRect(
+                    panelLeft - formLeft,
+                    panelTop - capsuleScreen.Top,
+                    panelWidth,
+                    panelHeight),
+                rowHeight,
+                scalePercent)
+            {
+                ShowStrip = true
+            };
+        }
+
+        var abovePanelBottom = capsuleScreen.Top - panelGap;
+        var availableAbove = abovePanelBottom - workingArea.Top;
+        if (!TryGetPanelSize(
+            request,
+            dpi,
+            scalePercent,
+            availableAbove,
+            out var abovePanelHeight,
+            out var aboveRowHeight))
+        {
+            return collapsed;
+        }
+
+        var aboveFormTop = abovePanelBottom - abovePanelHeight;
+        var aboveFormBounds = new IntRect(
+            formLeft,
+            aboveFormTop,
+            formWidth,
+            capsuleScreen.Bottom - aboveFormTop);
+        return new OverlayLayoutResult(
+            OverlayVisualState.Expanded,
+            CollapsedDisplayMode.TwoFields,
+            ExpansionDirection.Up,
+            host.Dpi,
+            aboveFormBounds,
+            new IntRect(
+                capsuleScreen.Left - formLeft,
+                capsuleScreen.Top - aboveFormTop,
+                capsuleWidth,
+                capsuleHeight),
+            new IntRect(
+                panelLeft - formLeft,
+                0,
+                panelWidth,
+                abovePanelHeight),
+            aboveRowHeight,
+            scalePercent)
+        {
+            ShowStrip = true
+        };
     }
 
     private static OverlayLayoutResult CalculateTitleBar(OverlayLayoutRequest request)

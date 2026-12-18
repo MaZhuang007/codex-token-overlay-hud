@@ -101,6 +101,11 @@ internal sealed class TokenStripForm : Form
     private Point _fixedTopLeft;
     private int _gestureStartScalePercent = ManualAttachmentRules.DefaultScalePercent;
     private OverlayEditPreviewEventArgs? _lastEditPreview;
+    private const int StripDragThresholdPixels = 5;
+    private bool _stripDragActive;
+    private bool _stripDragMoved;
+    private Point _stripDragStartScreen;
+    private Point _stripDragStartLocation;
 
     public TokenStripForm()
     {
@@ -131,6 +136,7 @@ internal sealed class TokenStripForm : Form
     }
 
     public event EventHandler? CapsuleClicked;
+    public event EventHandler<Point>? StripDragCompleted;
     public event EventHandler<OverlayEditPreviewEventArgs>? EditPreviewChanged;
     public event EventHandler<OverlayEditPreviewEventArgs>? EditGestureCompleted;
     public event EventHandler? EditSaveRequested;
@@ -138,6 +144,7 @@ internal sealed class TokenStripForm : Form
 
     public OverlayLayoutResult? CurrentLayout { get; private set; }
     public bool IsEditMode { get; private set; }
+    public bool IsStripDragging => _stripDragActive && _stripDragMoved;
     internal OverlayPresentation CurrentPresentation => _presentation;
     internal OverlayThemePalette CurrentThemePalette => _palette;
 
@@ -221,7 +228,10 @@ internal sealed class TokenStripForm : Form
             {
                 parameters.ExStyle |= WsExNoActivate;
             }
-            parameters.ClassStyle |= CsDropShadow;
+            if (CurrentLayout?.ShowStrip != true)
+            {
+                parameters.ClassStyle |= CsDropShadow;
+            }
             return parameters;
         }
     }
@@ -244,6 +254,11 @@ internal sealed class TokenStripForm : Form
         _palette = palette;
         BackColor = palette.Background;
         ForeColor = palette.Value;
+        var transparencyKey = CurrentLayout?.ShowStrip == true ? palette.Background : Color.Empty;
+        if (TransparencyKey != transparencyKey)
+        {
+            TransparencyKey = transparencyKey;
+        }
         Invalidate();
     }
 
@@ -257,6 +272,11 @@ internal sealed class TokenStripForm : Form
             layout.WindowBounds.Width,
             layout.WindowBounds.Height,
             BoundsSpecified.All);
+        var transparencyKey = layout.ShowStrip ? _palette.Background : Color.Empty;
+        if (TransparencyKey != transparencyKey)
+        {
+            TransparencyKey = transparencyKey;
+        }
 
         var metrics = OverlayRenderMetrics.Create(layout.Dpi, layout.ScalePercent);
         using var combined = new GraphicsPath();
@@ -391,6 +411,17 @@ internal sealed class TokenStripForm : Form
     protected override void OnMouseDown(MouseEventArgs eventArgs)
     {
         base.OnMouseDown(eventArgs);
+        if (!IsEditMode
+            && eventArgs.Button == MouseButtons.Left
+            && CurrentLayout is { ShowStrip: true }
+            && CurrentLayout.CapsuleBounds.Contains(eventArgs.Location.X, eventArgs.Location.Y))
+        {
+            _stripDragActive = true;
+            _stripDragMoved = false;
+            _stripDragStartScreen = PointToScreen(eventArgs.Location);
+            _stripDragStartLocation = Location;
+            Capture = true;
+        }
         HandleMouseDown(
             eventArgs.Button,
             eventArgs.Location,
@@ -400,12 +431,51 @@ internal sealed class TokenStripForm : Form
     protected override void OnMouseMove(MouseEventArgs eventArgs)
     {
         base.OnMouseMove(eventArgs);
+        if (_stripDragActive && !IsEditMode)
+        {
+            var cursor = Cursor.Position;
+            var deltaX = cursor.X - _stripDragStartScreen.X;
+            var deltaY = cursor.Y - _stripDragStartScreen.Y;
+            if (!_stripDragMoved
+                && (Math.Abs(deltaX) >= StripDragThresholdPixels || Math.Abs(deltaY) >= StripDragThresholdPixels))
+            {
+                _stripDragMoved = true;
+            }
+            if (_stripDragMoved)
+            {
+                Location = new Point(
+                    _stripDragStartLocation.X + deltaX,
+                    _stripDragStartLocation.Y + deltaY);
+            }
+            return;
+        }
         HandleMouseMove(eventArgs.Location, PointToScreen(eventArgs.Location));
     }
 
     protected override void OnMouseUp(MouseEventArgs eventArgs)
     {
         base.OnMouseUp(eventArgs);
+        if (_stripDragActive && !IsEditMode)
+        {
+            _stripDragActive = false;
+            if (Capture)
+            {
+                Capture = false;
+            }
+
+            if (_stripDragMoved)
+            {
+                _stripDragMoved = false;
+                var layout = CurrentLayout;
+                var center = layout is null
+                    ? new Point(Left + (Width / 2), Top + (Height / 2))
+                    : new Point(
+                        Left + layout.CapsuleBounds.X + (layout.CapsuleBounds.Width / 2),
+                        Top + layout.CapsuleBounds.Y + (layout.CapsuleBounds.Height / 2));
+                StripDragCompleted?.Invoke(this, center);
+                return;
+            }
+        }
         HandleMouseUp(
             eventArgs.Button,
             eventArgs.Location,
@@ -415,6 +485,11 @@ internal sealed class TokenStripForm : Form
     protected override void OnMouseCaptureChanged(EventArgs eventArgs)
     {
         base.OnMouseCaptureChanged(eventArgs);
+        if (_stripDragActive && !Capture)
+        {
+            _stripDragActive = false;
+            _stripDragMoved = false;
+        }
         if (Capture || _editGesture is null)
         {
             return;
@@ -606,6 +681,7 @@ internal sealed class TokenStripForm : Form
             FontStyle.Regular,
             GraphicsUnit.Point);
         using var backgroundBrush = new SolidBrush(_palette.Background);
+        using var panelBackgroundBrush = new SolidBrush(GetPanelBackgroundColor());
         using var borderPen = new Pen(_palette.Border, metrics.StrokeWidth);
         using var dividerPen = new Pen(_palette.Divider, metrics.StrokeWidth);
         using var progressTrackBrush = new SolidBrush(_palette.ProgressTrack);
@@ -627,13 +703,22 @@ internal sealed class TokenStripForm : Form
                 compactValueFont,
                 panelHeaderFont,
                 highlightedValueFont,
-                backgroundBrush,
+                panelBackgroundBrush,
                 borderPen,
                 dividerPen,
                 progressTrackBrush,
                 metrics,
                 decorations);
         }
+    }
+
+    private Color GetPanelBackgroundColor()
+    {
+        var background = _palette.Background;
+        return Color.FromArgb(
+            Math.Max(0, background.R - 8),
+            Math.Max(0, background.G - 8),
+            Math.Max(0, background.B - 8));
     }
 
     protected override void Dispose(bool disposing)
@@ -660,10 +745,13 @@ internal sealed class TokenStripForm : Form
         var layout = CurrentLayout!;
         var bounds = layout.CapsuleBounds.ToRectangle();
         using var path = CreateRoundedRectanglePath(bounds, metrics.CapsuleRadius);
-        graphics.FillPath(backgroundBrush, path);
-        if (decorations.ShowBorder)
+        if (!layout.ShowStrip)
         {
-            graphics.DrawPath(borderPen, path);
+            graphics.FillPath(backgroundBrush, path);
+            if (decorations.ShowBorder)
+            {
+                graphics.DrawPath(borderPen, path);
+            }
         }
 
         if (decorations.ShowDragHint)
@@ -697,6 +785,30 @@ internal sealed class TokenStripForm : Form
         if (layout.CollapsedDisplay == CollapsedDisplayMode.PrimaryOnly)
         {
             DrawCompactMetric(graphics, _presentation.Primary, content, labelFont, valueFont, metrics);
+            DrawEditHandle(graphics, dividerPen, metrics, decorations);
+            return;
+        }
+
+        if (layout.ShowStrip && _presentation.StripMetrics.Count > 0)
+        {
+            using var stripLabelFont = new Font(
+                "Segoe UI",
+                (float)(metrics.LabelFontPoints * 0.8d),
+                FontStyle.Regular,
+                GraphicsUnit.Point);
+            using var stripValueFont = new Font(
+                "Segoe UI Semibold",
+                (float)(metrics.CompactValueFontPoints * 0.75d),
+                FontStyle.Regular,
+                GraphicsUnit.Point);
+            DrawStripMetrics(
+                graphics,
+                _presentation.StripMetrics,
+                content,
+                stripLabelFont,
+                stripValueFont,
+                dividerPen,
+                metrics);
             DrawEditHandle(graphics, dividerPen, metrics, decorations);
             return;
         }
@@ -867,6 +979,138 @@ internal sealed class TokenStripForm : Form
             valueBounds,
             ValueColorFor(metric),
             TextFlags | TextFormatFlags.Right);
+    }
+
+    private void DrawStripMetrics(
+        Graphics graphics,
+        IReadOnlyList<OverlayMetric> strip,
+        Rectangle content,
+        Font labelFont,
+        Font valueFont,
+        Pen dividerPen,
+        OverlayRenderMetrics metrics)
+    {
+        var count = strip.Count;
+        if (count == 0 || content.Width <= 0 || content.Height <= 0)
+        {
+            return;
+        }
+
+        var gap = metrics.MetricGap;
+        var dividerWidth = metrics.StrokeWidth;
+        var reservedWidth = (count - 1) * ((2 * gap) + dividerWidth);
+        var usableWidth = Math.Max(0, content.Width - reservedWidth);
+        var weights = OverlayLayoutCalculator.BottomCenterStripFieldWidthsDip;
+        var weightTotal = 0;
+        for (var index = 0; index < count; index++)
+        {
+            weightTotal += index < weights.Length ? weights[index] : 1;
+        }
+
+        var widths = new int[count];
+        var usedWidth = 0;
+        for (var index = 0; index < count; index++)
+        {
+            if (index == count - 1)
+            {
+                widths[index] = Math.Max(0, usableWidth - usedWidth);
+            }
+            else
+            {
+                var weight = index < weights.Length ? weights[index] : 1;
+                var width = (int)Math.Round(usableWidth * weight / (double)weightTotal);
+                widths[index] = Math.Max(0, width);
+                usedWidth += width;
+            }
+        }
+
+        var dividerHeight = Math.Min(metrics.DividerHeight, content.Height);
+        var dividerTop = content.Top + ((content.Height - dividerHeight) / 2);
+        var cursor = content.Left;
+        for (var index = 0; index < count; index++)
+        {
+            var slotBounds = new Rectangle(
+                cursor,
+                content.Top,
+                widths[index],
+                content.Height);
+            DrawStripMetric(graphics, strip[index], slotBounds, labelFont, valueFont);
+            cursor += widths[index];
+            if (index < count - 1)
+            {
+                var dividerX = cursor + gap;
+                graphics.DrawLine(dividerPen, dividerX, dividerTop, dividerX, dividerTop + dividerHeight);
+                cursor += (2 * gap) + dividerWidth;
+            }
+        }
+    }
+
+    private void DrawStripMetric(
+        Graphics graphics,
+        OverlayMetric metric,
+        Rectangle bounds,
+        Font labelFont,
+        Font valueFont)
+    {
+        if (bounds.Width <= 0 || bounds.Height <= 0)
+        {
+            return;
+        }
+
+        const string separator = " : ";
+        var measureFlags = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine;
+        var labelWidth = TextRenderer.MeasureText(
+            graphics,
+            metric.ExpandedLabel,
+            labelFont,
+            Size.Empty,
+            measureFlags).Width;
+        var separatorWidth = TextRenderer.MeasureText(
+            graphics,
+            separator,
+            labelFont,
+            Size.Empty,
+            measureFlags).Width;
+        var valueWidth = TextRenderer.MeasureText(
+            graphics,
+            metric.Value,
+            valueFont,
+            Size.Empty,
+            measureFlags).Width;
+
+        var totalWidth = labelWidth + separatorWidth + valueWidth;
+        var startX = bounds.Left + Math.Max(0, (bounds.Width - totalWidth) / 2);
+        var labelBounds = new Rectangle(
+            startX,
+            bounds.Top,
+            Math.Max(0, Math.Min(labelWidth, bounds.Right - startX)),
+            bounds.Height);
+        if (labelBounds.Width > 0)
+        {
+            TextRenderer.DrawText(graphics, metric.ExpandedLabel, labelFont, labelBounds, _palette.Label, TextFlags);
+        }
+
+        var separatorLeft = labelBounds.Right;
+        var separatorBounds = new Rectangle(
+            separatorLeft,
+            bounds.Top,
+            Math.Max(0, Math.Min(separatorWidth, bounds.Right - separatorLeft)),
+            bounds.Height);
+        if (separatorBounds.Width > 0)
+        {
+            TextRenderer.DrawText(graphics, separator, labelFont, separatorBounds, _palette.Label, TextFlags);
+        }
+
+        var valueLeft = separatorBounds.Right;
+        var valueBounds = new Rectangle(
+            valueLeft,
+            bounds.Top,
+            Math.Max(0, bounds.Right - valueLeft),
+            bounds.Height);
+        if (valueBounds.Width > 0)
+        {
+            TextRenderer.DrawText(graphics, metric.Value, valueFont, valueBounds, ValueColorFor(metric), TextFlags);
+        }
     }
 
     private void DrawHighlightedMetric(

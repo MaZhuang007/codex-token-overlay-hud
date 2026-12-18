@@ -15,11 +15,26 @@ internal sealed record OverlayPresentation(
     IReadOnlyList<OverlayMetric> ExpandedRows,
     double ContextPercent,
     bool ShowContextProgress,
-    string? StatusText);
+    string? StatusText)
+{
+    public IReadOnlyList<OverlayMetric> StripMetrics { get; init; } = Array.Empty<OverlayMetric>();
+}
 
 internal static class OverlayPresentationBuilder
 {
     private const string NoValue = "—";
+
+    private static readonly DisplayField[] StripFields =
+    {
+        DisplayField.Speed,
+        DisplayField.Total,
+        DisplayField.CacheHitRate,
+        DisplayField.ContextRemaining,
+        DisplayField.Input,
+        DisplayField.Output,
+        DisplayField.TurnCost,
+        DisplayField.Cost
+    };
 
     public static OverlayPresentation CreateWaiting(
         string statusText,
@@ -34,7 +49,10 @@ internal static class OverlayPresentationBuilder
             CreateExpandedRows(visibleFields, primaryField, secondaryField, CreateWaitingMetric),
             0,
             false,
-            SanitizeSingleLine(statusText));
+            SanitizeSingleLine(statusText))
+        {
+            StripMetrics = StripFields.Select(CreateWaitingMetric).ToArray()
+        };
     }
 
     public static OverlayPresentation Create(
@@ -56,7 +74,10 @@ internal static class OverlayPresentationBuilder
                 field => CreateMetric(snapshot, field, contextPercent)),
             contextPercent,
             snapshot.HasContextUsage && (visibleFields & (DisplayField.ContextPercent | DisplayField.ContextRemaining)) != 0,
-            null);
+            null)
+        {
+            StripMetrics = StripFields.Select(field => CreateMetric(snapshot, field, contextPercent)).ToArray()
+        };
     }
 
     public static string FormatTokenCount(long value) => value switch
@@ -102,8 +123,22 @@ internal static class OverlayPresentationBuilder
             DisplayField.ContextPercent => "上下文百分比",
             DisplayField.Reasoning => "推理输出",
             DisplayField.Thread => "会话 ID",
+            DisplayField.Speed => "Token 速度",
+            DisplayField.Cost => "会话花费",
+            DisplayField.TurnCost => "本轮花费",
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
+    }
+
+    public static string FormatCost(decimal value)
+    {
+        var amount = value switch
+        {
+            < 0.01m => value.ToString("0.0000", CultureInfo.InvariantCulture),
+            < 100m => value.ToString("0.00##", CultureInfo.InvariantCulture),
+            _ => value.ToString("#,##0.00", CultureInfo.InvariantCulture)
+        };
+        return "¥" + amount;
     }
 
     private static void ValidateHighlightedFields(DisplayField primaryField, DisplayField secondaryField)
@@ -140,8 +175,15 @@ internal static class OverlayPresentationBuilder
         double contextPercent)
     {
         var labels = GetLabels(field);
-        if (field is DisplayField.Context or DisplayField.ContextPercent or DisplayField.ContextRemaining
-            && !snapshot.HasContextUsage)
+        var missingValue = field switch
+        {
+            DisplayField.Context or DisplayField.ContextPercent or DisplayField.ContextRemaining => !snapshot.HasContextUsage,
+            DisplayField.Speed => !snapshot.HasOutputSpeed,
+            DisplayField.Cost => !snapshot.HasSessionCost,
+            DisplayField.TurnCost => !snapshot.HasTurnCost,
+            _ => false
+        };
+        if (missingValue)
         {
             return new OverlayMetric(field, labels.Compact, labels.Expanded, NoValue, false);
         }
@@ -159,6 +201,9 @@ internal static class OverlayPresentationBuilder
             DisplayField.ContextPercent => $"{contextPercent:0}%",
             DisplayField.Reasoning => FormatTokenCount(snapshot.ReasoningOutputTokens),
             DisplayField.Thread => ShortThreadId(snapshot.ThreadId),
+            DisplayField.Speed => snapshot.OutputTokensPerSecond.ToString("0", CultureInfo.InvariantCulture) + " tok/s",
+            DisplayField.Cost => FormatCost(snapshot.SessionCostCny),
+            DisplayField.TurnCost => FormatCost(snapshot.TurnCostCny),
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
         var hasValue = field != DisplayField.Thread || !string.IsNullOrWhiteSpace(snapshot.ThreadId);
@@ -180,6 +225,9 @@ internal static class OverlayPresentationBuilder
             DisplayField.ContextPercent => ("上下文", "上下文占用"),
             DisplayField.Reasoning => ("推理", "推理输出"),
             DisplayField.Thread => ("会话", "会话"),
+            DisplayField.Speed => ("速度", "Token 速度"),
+            DisplayField.Cost => ("花费", "会话花费"),
+            DisplayField.TurnCost => ("本轮", "本轮花费"),
             _ => throw new ArgumentOutOfRangeException(nameof(field), field, "不支持的展示字段。")
         };
     }

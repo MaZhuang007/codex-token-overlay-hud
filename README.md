@@ -7,6 +7,20 @@ Codex Token Overlay is a read-only desktop companion that shows token usage for 
 > [!IMPORTANT]
 > This is an unofficial community project. It is not developed, endorsed, or supported by OpenAI. Codex Desktop's JSONL schema and IPC messages are internal implementation details and may change in a future Codex release.
 
+## Fork additions: bottom one-line transparent HUD (Windows only)
+
+This fork adds a single-line, fully transparent HUD strip for Codex Desktop on Windows. It sits bottom-center of the working area by default (just above the taskbar) and shows, in order:
+
+`Token 速度 : …`, `总 Token : …`, `缓存命中率 : …`, `上下文剩余 : …`, `输入 : …`, `输出 : …`, `本轮花费 : …`, `会话花费 : …`
+
+- **Draggable**: press and drag on any label, value or divider; the position is saved across restarts. Tray → 传统定位 → 底部居中 resets to the default bottom-center position.
+- **Click for details**: a click (without dragging) toggles the details panel above the strip.
+- **Token speed**: rolling output tokens/s from recent `token_count` samples (about 20 s window); shows `—` while idle.
+- **Session / turn cost**: computed per `token_usage_record` using the model and timestamp (DeepSeek peak/off-peak tiers, Moonshot flat prices) in CNY; session cost is the total and turn cost is the latest `turn_id`. Built-in prices: DeepSeek V4.1 Flash, DeepSeek V4 Pro, Kimi K3.1 Pro / Highspeed, Kimi K3; unknown models show `—`.
+- Transparent pixels pass mouse input through; press on the text or dividers to click or drag.
+
+Build instructions are unchanged (see "Build from source"). macOS does not include the HUD changes.
+
 ## Features
 
 - Follows the task selected in Codex Desktop, including a task that is not currently running.

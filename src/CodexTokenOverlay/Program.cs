@@ -91,6 +91,14 @@ internal sealed record TokenSnapshot(
     long ContextWindowTokens,
     DateTime UpdatedAtUtc)
 {
+    public long CacheWriteInputTokens { get; init; }
+    public double OutputTokensPerSecond { get; init; }
+    public bool HasOutputSpeed { get; init; }
+    public decimal SessionCostCny { get; init; }
+    public bool HasSessionCost { get; init; }
+    public decimal TurnCostCny { get; init; }
+    public bool HasTurnCost { get; init; }
+
     public bool HasContextUsage => ContextUsedTokens >= 0 && ContextWindowTokens > 0;
 
     public double ContextPercent => HasContextUsage
@@ -431,6 +439,9 @@ internal sealed class TokenLogMonitor : IDisposable
 {
     private const int TailBytes = 4 * 1024 * 1024;
     private const int HistoricalOverlapBytes = 256 * 1024;
+    private const double SpeedWindowSeconds = 20d;
+    private const double SpeedMaxSampleGapSeconds = 12d;
+    private const int SpeedMaxSamples = 10;
     private readonly string _sessionRoot;
     private readonly FileSystemWatcher? _watcher;
     private readonly ConcurrentQueue<string> _changedPaths = new();
@@ -440,6 +451,13 @@ internal sealed class TokenLogMonitor : IDisposable
     private DateTime _lastFullScanUtc = DateTime.MinValue;
     private TokenSnapshot? _lastSnapshot;
     private string? _selectedThreadId;
+    private string? _costLogPath;
+    private long _costOffset;
+    private decimal _sessionCostCny;
+    private int _pricedUsageCount;
+    private int _unpricedUsageCount;
+    private string? _currentTurnId;
+    private decimal _turnCostCny;
 
     public long ActiveSessionVersion { get; private set; }
 
@@ -513,6 +531,17 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             // 只有完整解析成功后才提交文件版本，避免卡在写到一半的 JSON 行。
             _activeWriteUtc = writeUtc;
+            UpdateSessionCost(_activeLogPath);
+            if (_pricedUsageCount > 0 && _unpricedUsageCount == 0)
+            {
+                parsed = parsed with
+                {
+                    SessionCostCny = _sessionCostCny,
+                    HasSessionCost = true,
+                    TurnCostCny = _turnCostCny,
+                    HasTurnCost = true
+                };
+            }
             _lastSnapshot = parsed;
         }
 
@@ -710,6 +739,143 @@ internal sealed class TokenLogMonitor : IDisposable
         ActiveSessionVersion++;
     }
 
+    private void UpdateSessionCost(string path)
+    {
+        try
+        {
+            if (!string.Equals(_costLogPath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                _costLogPath = path;
+                _costOffset = 0;
+                _sessionCostCny = 0m;
+                _pricedUsageCount = 0;
+                _unpricedUsageCount = 0;
+                _currentTurnId = null;
+                _turnCostCny = 0m;
+            }
+
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length < _costOffset)
+            {
+                _costOffset = 0;
+                _sessionCostCny = 0m;
+                _pricedUsageCount = 0;
+                _unpricedUsageCount = 0;
+                _currentTurnId = null;
+                _turnCostCny = 0m;
+            }
+
+            var remaining = stream.Length - _costOffset;
+            if (remaining <= 0 || remaining > int.MaxValue)
+            {
+                return;
+            }
+
+            stream.Seek(_costOffset, SeekOrigin.Begin);
+            var buffer = new byte[(int)remaining];
+            var read = 0;
+            while (read < buffer.Length)
+            {
+                var count = stream.Read(buffer, read, buffer.Length - read);
+                if (count == 0)
+                {
+                    break;
+                }
+
+                read += count;
+            }
+
+            if (read == 0)
+            {
+                return;
+            }
+
+            var lastNewline = Array.LastIndexOf(buffer, (byte)'\n', read - 1, read);
+            if (lastNewline < 0)
+            {
+                return;
+            }
+
+            var text = Encoding.UTF8.GetString(buffer, 0, lastNewline + 1);
+            foreach (var rawLine in text.Split('\n'))
+            {
+                var line = rawLine.Trim();
+                if (line.Length == 0 || !line.Contains("\"token_usage_record\"", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using var document = JsonDocument.Parse(line);
+                    var root = document.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object
+                        || !root.TryGetProperty("type", out var eventType)
+                        || eventType.ValueKind != JsonValueKind.String
+                        || eventType.GetString() != "token_usage_record"
+                        || !root.TryGetProperty("payload", out var payload)
+                        || payload.ValueKind != JsonValueKind.Object
+                        || !payload.TryGetProperty("usage", out var usage)
+                        || usage.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var model = payload.TryGetProperty("model", out var modelElement)
+                        && modelElement.ValueKind == JsonValueKind.String
+                        ? modelElement.GetString()
+                        : null;
+                    var turnId = payload.TryGetProperty("turn_id", out var turnElement)
+                        && turnElement.ValueKind == JsonValueKind.String
+                        ? turnElement.GetString()
+                        : null;
+                    var timestampUtc = root.TryGetProperty("timestamp", out var timestamp)
+                        && timestamp.ValueKind == JsonValueKind.String
+                        && timestamp.TryGetDateTimeOffset(out var eventTime)
+                        ? eventTime.UtcDateTime
+                        : DateTime.UtcNow;
+
+                    var inputTokens = GetLong(usage, "input_tokens");
+                    var cachedInputTokens = GetLong(usage, "cached_input_tokens");
+                    var cacheWriteInputTokens = GetLong(usage, "cache_write_input_tokens");
+                    var outputTokens = GetLong(usage, "output_tokens");
+                    if (PricingCatalog.TryEstimateCallCost(
+                        model,
+                        timestampUtc,
+                        inputTokens,
+                        cachedInputTokens,
+                        cacheWriteInputTokens,
+                        outputTokens,
+                        out var callCost))
+                    {
+                        _sessionCostCny += callCost;
+                        if (!string.Equals(_currentTurnId, turnId, StringComparison.Ordinal))
+                        {
+                            _currentTurnId = turnId;
+                            _turnCostCny = 0m;
+                        }
+                        _turnCostCny += callCost;
+                        _pricedUsageCount++;
+                    }
+                    else
+                    {
+                        _unpricedUsageCount++;
+                    }
+                }
+                catch (JsonException)
+                {
+                    // 未写完的行保持原样，等下一次文件变更时再计入。
+                }
+            }
+
+            _costOffset += lastNewline + 1;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // 日志暂时不可读时保留上一次累计结果。
+        }
+    }
+
     private static TokenSnapshot? TryReadLatestTokenSnapshot(string path, DateTime writeUtc)
     {
         try
@@ -766,6 +932,10 @@ internal sealed class TokenLogMonitor : IDisposable
     private static TokenSnapshot? TryParseLatestTokenSnapshot(string text, string path, DateTime writeUtc)
     {
         var lines = text.Split('\n');
+        TokenSnapshot? latest = null;
+        var latestEventTime = default(DateTime);
+        var speedSamples = new List<(DateTime TimeUtc, long OutputTokens)>();
+        var previousSampleTime = default(DateTime);
 
         for (var index = lines.Length - 1; index >= 0; index--)
         {
@@ -804,13 +974,43 @@ internal sealed class TokenLogMonitor : IDisposable
                     continue;
                 }
 
+                if (latest is not null)
+                {
+                    if (speedSamples.Count >= SpeedMaxSamples)
+                    {
+                        break;
+                    }
+
+                    if (root.TryGetProperty("timestamp", out var sampleTimestamp)
+                        && sampleTimestamp.ValueKind == JsonValueKind.String
+                        && sampleTimestamp.TryGetDateTimeOffset(out var sampleTime))
+                    {
+                        var sampleUtc = sampleTime.UtcDateTime;
+                        if (previousSampleTime != default
+                            && (previousSampleTime - sampleUtc).TotalSeconds > SpeedMaxSampleGapSeconds)
+                        {
+                            break;
+                        }
+
+                        if ((latestEventTime - sampleUtc).TotalSeconds > SpeedWindowSeconds)
+                        {
+                            break;
+                        }
+
+                        speedSamples.Add((sampleUtc, GetLong(total, "output_tokens")));
+                        previousSampleTime = sampleUtc;
+                    }
+
+                    continue;
+                }
+
                 info.TryGetProperty("last_token_usage", out var last);
                 var updatedAtUtc = root.TryGetProperty("timestamp", out var timestamp)
                     && timestamp.ValueKind == JsonValueKind.String
                     && timestamp.TryGetDateTimeOffset(out var eventTime)
                     ? eventTime.UtcDateTime
                     : writeUtc;
-                return new TokenSnapshot(
+                latest = new TokenSnapshot(
                     ExtractThreadId(path),
                     path,
                     GetLong(total, "total_tokens"),
@@ -820,7 +1020,13 @@ internal sealed class TokenLogMonitor : IDisposable
                     GetLong(total, "reasoning_output_tokens"),
                     GetLong(last, "total_tokens", fallback: -1),
                     GetLong(info, "model_context_window"),
-                    updatedAtUtc);
+                    updatedAtUtc)
+                {
+                    CacheWriteInputTokens = GetLong(total, "cache_write_input_tokens")
+                };
+                latestEventTime = updatedAtUtc;
+                speedSamples.Add((updatedAtUtc, GetLong(total, "output_tokens")));
+                previousSampleTime = updatedAtUtc;
             }
             catch (JsonException)
             {
@@ -828,7 +1034,28 @@ internal sealed class TokenLogMonitor : IDisposable
             }
         }
 
-        return null;
+        if (latest is null)
+        {
+            return null;
+        }
+
+        if (speedSamples.Count >= 2)
+        {
+            var newest = speedSamples[0];
+            var oldest = speedSamples[^1];
+            var seconds = (newest.TimeUtc - oldest.TimeUtc).TotalSeconds;
+            var outputDelta = newest.OutputTokens - oldest.OutputTokens;
+            if (seconds >= 0.5d && outputDelta > 0)
+            {
+                latest = latest with
+                {
+                    OutputTokensPerSecond = outputDelta / seconds,
+                    HasOutputSpeed = true
+                };
+            }
+        }
+
+        return latest;
     }
 
     private static long GetLong(JsonElement element, string propertyName, long fallback = 0)

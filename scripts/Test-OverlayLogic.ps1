@@ -1624,7 +1624,7 @@ try {
 
         $migrated = Get-ProbeCase $response 'migrate-real-old-settings'
         Assert-Condition ($migrated.Settings.SettingsVersion -eq 1) '旧设置未迁移到版本 1。'
-        Assert-Condition ($migrated.Settings.AnchorMode -eq 3) '旧设置迁移后未切换到标题栏右上。'
+        Assert-Condition ($migrated.Settings.AnchorMode -eq 4) '旧设置迁移后未切换到底部居中。'
         Assert-Condition ($migrated.Settings.VisibleFields -eq 511) '旧设置迁移后未保留可见字段。'
         Assert-Condition ($migrated.Settings.CollapsedPrimaryField -eq 1) '旧设置迁移后左侧指标不正确。'
         Assert-Condition ($migrated.Settings.CollapsedSecondaryField -eq 1024) '旧设置迁移后右侧指标不正确。'
@@ -1647,17 +1647,17 @@ try {
         Assert-Condition ($swapped.Settings.CollapsedSecondaryField -eq 1) '重复选择时未交换原左侧指标。'
 
         $repaired = Get-ProbeCase $response 'repair-unknown-values'
-        Assert-Condition ($repaired.Settings.AnchorMode -eq 3) '未知吸附模式未回退到标题栏右上。'
+        Assert-Condition ($repaired.Settings.AnchorMode -eq 4) '未知吸附模式未回退到底部居中。'
         Assert-Condition ($repaired.Settings.VisibleFields -eq 1) '全未知可见字段未回退到总 Token。'
         Assert-Condition ($repaired.Settings.CollapsedPrimaryField -eq 1) '无效左侧指标未回退到总 Token。'
         Assert-Condition ($repaired.Settings.CollapsedSecondaryField -eq 64) '无效右侧指标未回退到上下文百分比。'
 
         $missing = Get-ProbeCase $response 'missing-settings-file'
         Assert-Condition ($missing.Settings.SettingsVersion -eq 1) '缺少设置文件时未使用当前版本默认值。'
-        Assert-Condition ($missing.Settings.AnchorMode -eq 3) '缺少设置文件时默认吸附模式不正确。'
+        Assert-Condition ($missing.Settings.AnchorMode -eq 4) '缺少设置文件时默认吸附模式不正确。'
         Assert-Condition ($missing.Settings.CollapsedPrimaryField -eq 1) '缺少设置文件时默认左侧指标不正确。'
         Assert-Condition ($missing.Settings.CollapsedSecondaryField -eq 1024) '缺少设置文件时默认右侧指标不正确。'
-        Assert-Condition ($missing.Settings.ManualPlacementEnabled -eq $true) '缺少设置文件时必须启用默认手动放置。'
+        Assert-Condition ($missing.Settings.ManualPlacementEnabled -eq $false) '缺少设置文件时默认不应启用手动放置（使用底部居中）。'
         Assert-Condition ($missing.Settings.MainAttachment.ReferencePoint -eq 2) '缺少设置文件时默认主窗口参考点不正确。'
         Assert-Condition ($missing.Settings.MainAttachment.OffsetXDip -eq -344 -and $missing.Settings.MainAttachment.OffsetYDip -eq 24) '缺少设置文件时默认主窗口偏移不正确。'
         $defaultWindowRight = 900
@@ -1681,19 +1681,19 @@ try {
         Assert-Condition (-not (Test-Path -LiteralPath $missingSettingsPath)) '缺少设置文件不应触发写入。'
 
         $empty = Get-ProbeCase $response 'empty-settings-file'
-        Assert-Condition ($empty.Settings.ManualPlacementEnabled -eq $true) '空设置文件时必须使用默认手动放置。'
+        Assert-Condition ($empty.Settings.ManualPlacementEnabled -eq $false) '空设置文件时默认不应启用手动放置（使用底部居中）。'
         Assert-Condition ($empty.Settings.MainAttachment.ReferencePoint -eq 2) '空设置文件时默认主窗口参考点不正确。'
         Assert-Condition ($empty.Settings.MainAttachment.OffsetXDip -eq -344 -and $empty.Settings.MainAttachment.OffsetYDip -eq 24) '空设置文件时默认主窗口偏移不正确。'
         Assert-Condition ($empty.Settings.OverlayScalePercent -eq 100) '空设置文件时默认缩放不正确。'
 
         $loadedLegacy = Get-ProbeCase $response 'load-legacy-settings-and-persist'
-        Assert-Condition ($loadedLegacy.Settings.AnchorMode -eq 3) '旧设置文件加载后未迁移到标题栏右上。'
+        Assert-Condition ($loadedLegacy.Settings.AnchorMode -eq 4) '旧设置文件加载后未迁移到底部居中。'
         Assert-Condition ($loadedLegacy.MustPersist -eq $true) '旧设置文件首次加载后必须立即迁移。'
         Assert-Condition ($loadedLegacy.Settings.ManualPlacementEnabled -eq $false) '旧版无版本设置加载迁移时必须保持传统模式。'
         Assert-Condition (Test-Path -LiteralPath $migratedSettingsPath -PathType Leaf) '旧设置文件迁移后未立即保存。'
 
         $reloadedMigration = Get-ProbeCase $response 'reload-migrated-settings'
-        Assert-Condition ($reloadedMigration.Settings.AnchorMode -eq 3) '已迁移设置重载后被错误覆盖。'
+        Assert-Condition ($reloadedMigration.Settings.AnchorMode -eq 4) '已迁移设置重载后被错误覆盖。'
         Assert-Condition ($reloadedMigration.MustPersist -eq $false) '已迁移设置重载时不应再次迁移。'
         Assert-Condition ($reloadedMigration.Settings.ManualPlacementEnabled -eq $false) '旧版无版本设置写回并重载后必须保持传统模式。'
 
@@ -1756,7 +1756,7 @@ try {
 
         $invalidJson = Get-ProbeCase $response 'invalid-json-defaults'
         Assert-Condition ($invalidJson.Settings.SettingsVersion -eq 1) '损坏 JSON 未回退到当前默认版本。'
-        Assert-Condition ($invalidJson.Settings.AnchorMode -eq 3) '损坏 JSON 未回退到默认吸附模式。'
+        Assert-Condition ($invalidJson.Settings.AnchorMode -eq 4) '损坏 JSON 未回退到默认吸附模式。'
         Assert-Condition ($invalidJson.Settings.CollapsedPrimaryField -eq 1) '损坏 JSON 未回退到默认左侧指标。'
         Assert-Condition ($invalidJson.Settings.CollapsedSecondaryField -eq 1024) '损坏 JSON 未回退到默认右侧指标。'
     }

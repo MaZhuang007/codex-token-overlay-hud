@@ -8,7 +8,8 @@ internal enum AnchorMode
     Auto = 0,
     InsideTopRight = 1,
     InsideBottomRight = 2,
-    TitleBarTopRight = 3
+    TitleBarTopRight = 3,
+    BottomCenter = 4
 }
 
 [Flags]
@@ -25,7 +26,10 @@ internal enum DisplayField
     Reasoning = 1 << 7,
     Thread = 1 << 8,
     CacheHitRate = 1 << 9,
-    ContextRemaining = 1 << 10
+    ContextRemaining = 1 << 10,
+    Speed = 1 << 11,
+    Cost = 1 << 12,
+    TurnCost = 1 << 13
 }
 
 internal enum CollapsedSlot { Primary, Secondary }
@@ -36,11 +40,13 @@ internal static class DisplayFieldRules
         DisplayField.Total | DisplayField.Input | DisplayField.Output |
         DisplayField.CacheHit | DisplayField.CacheMiss | DisplayField.Context |
         DisplayField.ContextPercent | DisplayField.Reasoning | DisplayField.Thread |
-        DisplayField.CacheHitRate | DisplayField.ContextRemaining;
+        DisplayField.CacheHitRate | DisplayField.ContextRemaining |
+        DisplayField.Speed | DisplayField.Cost | DisplayField.TurnCost;
 
     public static readonly IReadOnlyList<DisplayField> Ordered = new[]
     {
         DisplayField.Total, DisplayField.Input, DisplayField.Output,
+        DisplayField.Speed, DisplayField.Cost, DisplayField.TurnCost,
         DisplayField.CacheHit, DisplayField.CacheHitRate, DisplayField.CacheMiss, DisplayField.Context,
         DisplayField.ContextPercent, DisplayField.ContextRemaining, DisplayField.Reasoning, DisplayField.Thread
     };
@@ -81,6 +87,9 @@ internal sealed class OverlaySettings
         DisplayField.Total
         | DisplayField.Input
         | DisplayField.Output
+        | DisplayField.Speed
+        | DisplayField.Cost
+        | DisplayField.TurnCost
         | DisplayField.CacheHit
         | DisplayField.CacheHitRate
         | DisplayField.CacheMiss
@@ -99,6 +108,9 @@ internal sealed class OverlaySettings
         public bool? ManualPlacementEnabled { get; set; }
         public PersistedWindowAttachment? MainAttachment { get; set; }
         public int? OverlayScalePercent { get; set; }
+        public bool? StripPositionCustom { get; set; }
+        public double? StripCenterXDip { get; set; }
+        public double? StripCenterYDip { get; set; }
     }
 
     private sealed class PersistedWindowAttachment
@@ -119,17 +131,20 @@ internal sealed class OverlaySettings
     public bool ManualPlacementEnabled { get; set; }
     public WindowAttachment MainAttachment { get; set; } = ManualAttachmentRules.DefaultMainAttachment;
     public int OverlayScalePercent { get; set; }
+    public bool StripPositionCustom { get; set; }
+    public double StripCenterXDip { get; set; }
+    public double StripCenterYDip { get; set; }
 
     public static OverlaySettings CreateDefault()
     {
         return new OverlaySettings
         {
             SettingsVersion = CurrentSettingsVersion,
-            AnchorMode = AnchorMode.TitleBarTopRight,
+            AnchorMode = AnchorMode.BottomCenter,
             VisibleFields = DefaultVisibleFields,
             CollapsedPrimaryField = DisplayField.Total,
             CollapsedSecondaryField = DisplayField.ContextRemaining,
-            ManualPlacementEnabled = true,
+            ManualPlacementEnabled = false,
             MainAttachment = ManualAttachmentRules.DefaultMainAttachment,
             OverlayScalePercent = ManualAttachmentRules.DefaultScalePercent
         };
@@ -198,6 +213,9 @@ internal sealed class OverlaySettings
 
             settings.OverlayScalePercent = ManualAttachmentRules.SanitizeScale(
                 persisted.OverlayScalePercent);
+            settings.StripPositionCustom = persisted.StripPositionCustom ?? false;
+            settings.StripCenterXDip = persisted.StripCenterXDip is double x && double.IsFinite(x) ? x : 0d;
+            settings.StripCenterYDip = persisted.StripCenterYDip is double y && double.IsFinite(y) ? y : 0d;
             return new OverlaySettingsLoadResult(settings, false);
         }
         catch (JsonException)
@@ -219,7 +237,10 @@ internal sealed class OverlaySettings
             CollapsedSecondaryField = (int)CollapsedSecondaryField,
             ManualPlacementEnabled = ManualPlacementEnabled,
             MainAttachment = SerializeAttachment(ManualAttachmentRules.SanitizeMain(MainAttachment)),
-            OverlayScalePercent = ManualAttachmentRules.SanitizeScale(OverlayScalePercent)
+            OverlayScalePercent = ManualAttachmentRules.SanitizeScale(OverlayScalePercent),
+            StripPositionCustom = StripPositionCustom,
+            StripCenterXDip = double.IsFinite(StripCenterXDip) ? StripCenterXDip : 0d,
+            StripCenterYDip = double.IsFinite(StripCenterYDip) ? StripCenterYDip : 0d
         };
         return JsonSerializer.Serialize(persisted, JsonOptions);
     }
@@ -326,7 +347,8 @@ internal sealed class OverlaySettings
             (int)AnchorMode.InsideTopRight => AnchorMode.InsideTopRight,
             (int)AnchorMode.InsideBottomRight => AnchorMode.InsideBottomRight,
             (int)AnchorMode.TitleBarTopRight => AnchorMode.TitleBarTopRight,
-            _ => AnchorMode.TitleBarTopRight
+            (int)AnchorMode.BottomCenter => AnchorMode.BottomCenter,
+            _ => AnchorMode.BottomCenter
         };
     }
 
